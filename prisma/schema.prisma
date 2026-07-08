@@ -1,0 +1,712 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================
+//  MASTER IDENTITY & ACCESS CONTROL
+// ============================================================
+
+model User {
+  id                String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  email             String    @unique @db.VarChar
+  password_hash     String    @db.VarChar
+  first_name        String    @db.VarChar
+  last_name         String?   @db.VarChar
+  phone             String?   @db.VarChar
+  profile_photo_url String?   @db.VarChar
+  
+  user_type         String    @db.VarChar // 'SUPER_ADMIN' | 'ORG_USER'
+  
+  organization_id   String?   @db.Uuid
+  organization      Organization? @relation(fields: [organization_id], references: [id])
+
+  is_active         Boolean   @default(true)
+  last_login_at     DateTime? @db.Timestamp()
+  deleted_at        DateTime? @db.Timestamp()
+
+  created_at        DateTime  @default(now()) @db.Timestamp()
+  updated_at        DateTime  @default(now()) @updatedAt @db.Timestamp()
+
+  // Relations
+  created_orgs               Organization[]          @relation("SuperAdminCreator")
+  employee_profile           Employee?
+  assigned_system_roles      UserSystemRole[]        @relation("UserSystemRoles")
+  roles_assigned_by_me       UserSystemRole[]        @relation("RoleAssigner")
+  right_overrides            UserRightOverride[]     @relation("UserOverrides")
+  overrides_granted_by_me    UserRightOverride[]     @relation("OverrideGranter")
+  org_roles_assigned_by_me   EmployeeOrgRole[]       @relation("OrgRoleAssigner")
+  uploaded_documents         EmployeeDocument[]      @relation("DocumentUploader")
+  uploaded_attachments       RequestAttachment[]     @relation("AttachmentUploader")
+  changed_request_statuses   RequestStatusHistory[]  @relation("StatusChanger")
+  notifications              Notification[]
+  emails_received            EmailQueue[]            @relation("EmailRecipient")
+  emails_triggered           EmailQueue[]            @relation("EmailTriggerer")
+  audit_logs                 AuditLog[]              @relation("ActorLogs")
+  super_admin_audit_logs     SuperAdminAuditLog[]    @relation("SAActorLogs")
+
+  @@index([email])
+  @@index([organization_id])
+  @@index([user_type])
+  @@map("users")
+}
+
+model SystemRole {
+  id               String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code             String   @unique @db.VarChar
+  name             String   @db.VarChar
+  description      String?  @db.Text
+  is_active        Boolean  @default(true)
+  created_at       DateTime @default(now()) @db.Timestamp()
+  updated_at       DateTime @default(now()) @updatedAt @db.Timestamp()
+
+  // Relations
+  role_rights      SystemRoleRight[]
+  user_assignments UserSystemRole[]
+  target_routings  RequestTypeRouting[] @relation("TargetRole")
+  fallback_routings RequestTypeRouting[] @relation("FallbackRole")
+
+  @@map("system_roles")
+}
+
+model Right {
+  id               String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code             String   @unique @db.VarChar
+  name             String   @db.VarChar
+  description      String?  @db.Text
+  module           String   @db.VarChar
+  created_at       DateTime @default(now()) @db.Timestamp()
+
+  // Relations
+  system_roles     SystemRoleRight[]
+  user_overrides   UserRightOverride[]
+
+  @@map("rights")
+}
+
+model SystemRoleRight {
+  id             String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  system_role_id String     @db.Uuid
+  right_id       String     @db.Uuid
+  created_at     DateTime   @default(now()) @db.Timestamp()
+
+  system_role    SystemRole @relation(fields: [system_role_id], references: [id], onDelete: Cascade)
+  right          Right      @relation(fields: [right_id], references: [id], onDelete: Cascade)
+
+  @@unique([system_role_id, right_id], name: "uq_system_role_right")
+  @@index([system_role_id])
+  @@index([right_id])
+  @@map("system_role_rights")
+}
+
+model UserSystemRole {
+  id              String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  user_id         String        @db.Uuid
+  system_role_id  String        @db.Uuid
+  organization_id String?       @db.Uuid
+  assigned_by     String?       @db.Uuid
+  assigned_at     DateTime      @default(now()) @db.Timestamp()
+
+  user            User          @relation("UserSystemRoles", fields: [user_id], references: [id], onDelete: Cascade)
+  system_role     SystemRole    @relation(fields: [system_role_id], references: [id])
+  organization    Organization? @relation(fields: [organization_id], references: [id])
+  assigner        User?         @relation("RoleAssigner", fields: [assigned_by], references: [id])
+
+  @@unique([user_id, system_role_id, organization_id], name: "uq_user_system_role_org")
+  @@index([user_id])
+  @@index([system_role_id])
+  @@index([organization_id])
+  @@map("user_system_roles")
+}
+
+model UserRightOverride {
+  id              String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  user_id         String        @db.Uuid
+  right_id        String        @db.Uuid
+  organization_id String?       @db.Uuid
+  is_granted      Boolean
+  reason          String?       @db.Text
+  granted_by      String?       @db.Uuid
+  created_at      DateTime      @default(now()) @db.Timestamp()
+
+  user            User          @relation("UserOverrides", fields: [user_id], references: [id], onDelete: Cascade)
+  right           Right         @relation(fields: [right_id], references: [id], onDelete: Cascade)
+  organization    Organization? @relation(fields: [organization_id], references: [id])
+  granter         User?         @relation("OverrideGranter", fields: [granted_by], references: [id])
+
+  @@unique([user_id, right_id, organization_id], name: "uq_user_right_override")
+  @@index([user_id])
+  @@index([right_id])
+  @@map("user_right_overrides")
+}
+
+// ============================================================
+//  ORGANIZATIONS
+// ============================================================
+
+model Organization {
+  id                      String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name                    String    @unique @db.VarChar
+  slug                    String    @unique @db.VarChar
+  logo_url                String?   @db.VarChar
+  subscription_plan       String?   @db.VarChar
+  subscription_start_date DateTime? @db.Date
+  subscription_end_date   DateTime? @db.Date
+  max_employees           Int?
+  is_active               Boolean   @default(true)
+  deleted_at              DateTime? @db.Timestamp()
+
+  created_by_user_id      String?   @db.Uuid
+  created_by              User?     @relation("SuperAdminCreator", fields: [created_by_user_id], references: [id])
+  
+  created_at              DateTime  @default(now()) @db.Timestamp()
+  updated_at              DateTime  @default(now()) @updatedAt @db.Timestamp()
+
+  // Relations
+  users                   User[]
+  settings                OrganizationSetting?
+  user_system_roles       UserSystemRole[]
+  user_right_overrides    UserRightOverride[]
+  employees               Employee[]
+  org_roles               OrgRole[]
+  employee_org_roles      EmployeeOrgRole[]
+  departments             Department[]
+  department_admins       DepartmentAdmin[]
+  employee_documents      EmployeeDocument[]
+  holidays                Holiday[]
+  request_types           RequestType[]
+  request_type_routings   RequestTypeRouting[]
+  request_fields          RequestField[]
+  requests                Request[]
+  request_field_values    RequestFieldValue[]
+  request_attachments     RequestAttachment[]
+  request_approvals       RequestApproval[]
+  request_comments        RequestComment[]
+  request_status_history  RequestStatusHistory[]
+  leave_balances          LeaveBalance[]
+  notifications           Notification[]
+  email_queues            EmailQueue[]
+  audit_logs              AuditLog[]
+
+  @@map("organizations")
+}
+
+model OrganizationSetting {
+  id                     String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organization_id        String       @unique @db.Uuid
+  organization           Organization @relation(fields: [organization_id], references: [id], onDelete: Cascade)
+
+  timezone               String       @default("UTC") @db.VarChar
+  date_format            String       @default("YYYY-MM-DD") @db.VarChar
+  working_days           String       @default("MON,TUE,WED,THU,FRI") @db.VarChar
+  max_attachment_size_mb Int          @default(10)
+  allow_self_withdrawal  Boolean      @default(true)
+
+  created_at             DateTime     @default(now()) @db.Timestamp()
+  updated_at             DateTime     @default(now()) @updatedAt @db.Timestamp()
+
+  @@map("organization_settings")
+}
+
+// ============================================================
+//  EMPLOYEES & DEPARTMENTS
+// ============================================================
+
+model Employee {
+  id                   String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  user_id              String       @unique @db.Uuid
+  organization_id      String       @db.Uuid
+  employee_code        String       @db.VarChar
+  designation          String?      @db.VarChar
+  department_id        String?      @db.Uuid
+  reporting_manager_id String?      @db.Uuid
+  joined_date          DateTime?    @db.Date
+  status               Boolean      @default(true)
+  deleted_at           DateTime?    @db.Timestamp()
+  created_at           DateTime     @default(now()) @db.Timestamp()
+  updated_at           DateTime     @default(now()) @updatedAt @db.Timestamp()
+
+  user                 User         @relation(fields: [user_id], references: [id], onDelete: Cascade)
+  organization         Organization @relation(fields: [organization_id], references: [id])
+  department           Department?  @relation(fields: [department_id], references: [id], onDelete: SetNull)
+  reporting_manager    Employee?    @relation("ManagerReports", fields: [reporting_manager_id], references: [id], onDelete: SetNull)
+  
+  direct_reports       Employee[]   @relation("ManagerReports")
+  org_roles            EmployeeOrgRole[]
+  managed_departments  DepartmentAdmin[]
+  documents            EmployeeDocument[]
+  requests             Request[]
+  approvals            RequestApproval[] @relation("Approver")
+  delegations          RequestApproval[] @relation("DelegatedTo")
+  comments             RequestComment[]
+  leave_balances       LeaveBalance[]
+
+  @@unique([organization_id, employee_code], name: "uq_emp_org_code")
+  @@index([user_id])
+  @@index([organization_id])
+  @@index([department_id])
+  @@index([reporting_manager_id])
+  @@map("employees")
+}
+
+model Department {
+  id              String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organization_id String       @db.Uuid
+  name            String       @db.VarChar
+  description     String?      @db.Text
+  is_active       Boolean      @default(true)
+  deleted_at      DateTime?    @db.Timestamp()
+  created_at      DateTime     @default(now()) @db.Timestamp()
+  updated_at      DateTime     @default(now()) @updatedAt @db.Timestamp()
+
+  organization    Organization @relation(fields: [organization_id], references: [id])
+  employees       Employee[]
+  admins          DepartmentAdmin[]
+  requests        Request[]
+
+  @@unique([organization_id, name], name: "uq_dept_org_name")
+  @@index([organization_id])
+  @@map("departments")
+}
+
+model DepartmentAdmin {
+  id              String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organization_id String       @db.Uuid
+  department_id   String       @db.Uuid
+  employee_id     String       @db.Uuid
+  assigned_at     DateTime     @default(now()) @db.Timestamp()
+
+  organization    Organization @relation(fields: [organization_id], references: [id])
+  department      Department   @relation(fields: [department_id], references: [id], onDelete: Cascade)
+  employee        Employee     @relation(fields: [employee_id], references: [id], onDelete: Cascade)
+
+  @@unique([department_id, employee_id], name: "uq_dept_admin")
+  @@index([organization_id])
+  @@map("department_admins")
+}
+
+model OrgRole {
+  id              String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organization_id String       @db.Uuid
+  role_code       String       @db.VarChar
+  role_name       String       @db.VarChar
+  description     String?      @db.Text
+  is_active       Boolean      @default(true)
+  deleted_at      DateTime?    @db.Timestamp()
+  created_at      DateTime     @default(now()) @db.Timestamp()
+  updated_at      DateTime     @default(now()) @updatedAt @db.Timestamp()
+
+  organization    Organization @relation(fields: [organization_id], references: [id])
+  employee_roles  EmployeeOrgRole[]
+
+  @@unique([organization_id, role_code], name: "uq_orgrole_org_code")
+  @@index([organization_id])
+  @@map("org_roles")
+}
+
+model EmployeeOrgRole {
+  id              String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organization_id String       @db.Uuid
+  employee_id     String       @db.Uuid
+  org_role_id     String       @db.Uuid
+  assigned_by     String?      @db.Uuid
+  assigned_at     DateTime     @default(now()) @db.Timestamp()
+
+  organization    Organization @relation(fields: [organization_id], references: [id])
+  employee        Employee     @relation(fields: [employee_id], references: [id], onDelete: Cascade)
+  org_role        OrgRole      @relation(fields: [org_role_id], references: [id])
+  assigner        User?        @relation("OrgRoleAssigner", fields: [assigned_by], references: [id])
+
+  @@unique([employee_id, org_role_id], name: "uq_emp_org_role")
+  @@index([organization_id])
+  @@index([employee_id])
+  @@index([org_role_id])
+  @@map("employee_org_roles")
+}
+
+// ============================================================
+//  MISCELLANEOUS (DOCUMENTS, HOLIDAYS)
+// ============================================================
+
+model EmployeeDocument {
+  id              String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organization_id String       @db.Uuid
+  employee_id     String       @db.Uuid
+  document_type   String       @db.VarChar
+  file_name       String       @db.VarChar
+  file_url        String       @db.VarChar
+  file_size_kb    Int?
+  mime_type       String?      @db.VarChar
+  uploaded_by     String       @db.Uuid
+  deleted_at      DateTime?    @db.Timestamp()
+  created_at      DateTime     @default(now()) @db.Timestamp()
+
+  organization    Organization @relation(fields: [organization_id], references: [id])
+  employee        Employee     @relation(fields: [employee_id], references: [id], onDelete: Cascade)
+  uploader        User         @relation("DocumentUploader", fields: [uploaded_by], references: [id])
+
+  @@index([organization_id])
+  @@index([employee_id])
+  @@map("employee_documents")
+}
+
+model Holiday {
+  id              String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organization_id String       @db.Uuid
+  name            String       @db.VarChar
+  holiday_type    String       @db.VarChar
+  date            DateTime     @db.Date
+  is_optional     Boolean      @default(false)
+  created_at      DateTime     @default(now()) @db.Timestamp()
+
+  organization    Organization @relation(fields: [organization_id], references: [id])
+
+  @@unique([organization_id, date, name], name: "uq_holiday_org_date_name")
+  @@index([organization_id])
+  @@map("holidays")
+}
+
+// ============================================================
+//  REQUESTS & WORKFLOW
+// ============================================================
+
+model RequestType {
+  id              String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organization_id String       @db.Uuid
+  code            String       @db.VarChar
+  name            String       @db.VarChar
+  description     String?      @db.Text
+  is_leave_type   Boolean      @default(false)
+  is_active       Boolean      @default(true)
+  deleted_at      DateTime?    @db.Timestamp()
+  created_at      DateTime     @default(now()) @db.Timestamp()
+  updated_at      DateTime     @default(now()) @updatedAt @db.Timestamp()
+
+  organization    Organization @relation(fields: [organization_id], references: [id])
+  routings        RequestTypeRouting[]
+  fields          RequestField[]
+  requests        Request[]
+  leave_balances  LeaveBalance[]
+
+  @@unique([organization_id, code], name: "uq_reqtype_org_code")
+  @@index([organization_id])
+  @@map("request_types")
+}
+
+model RequestTypeRouting {
+  id               String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organization_id  String       @db.Uuid
+  request_type_id  String       @db.Uuid
+  approval_level   Int
+  target_role_id   String       @db.Uuid
+  sla_hours        Int?
+  fallback_role_id String?      @db.Uuid
+  active           Boolean      @default(true)
+  created_at       DateTime     @default(now()) @db.Timestamp()
+
+  organization     Organization @relation(fields: [organization_id], references: [id])
+  request_type     RequestType  @relation(fields: [request_type_id], references: [id], onDelete: Cascade)
+  target_role      SystemRole   @relation("TargetRole", fields: [target_role_id], references: [id])
+  fallback_role    SystemRole?  @relation("FallbackRole", fields: [fallback_role_id], references: [id])
+
+  @@unique([request_type_id, approval_level], name: "uq_routing_type_level")
+  @@index([organization_id])
+  @@index([request_type_id])
+  @@map("request_type_routing")
+}
+
+model RequestField {
+  id              String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organization_id String       @db.Uuid
+  request_type_id String       @db.Uuid
+  field_name      String       @db.VarChar
+  field_label     String       @db.VarChar
+  field_type      String       @db.VarChar
+  options         String?      @db.Text // JSON string
+  required        Boolean      @default(false)
+  sort_order      Int          @default(0)
+  deleted_at      DateTime?    @db.Timestamp()
+  created_at      DateTime     @default(now()) @db.Timestamp()
+
+  organization    Organization @relation(fields: [organization_id], references: [id])
+  request_type    RequestType  @relation(fields: [request_type_id], references: [id], onDelete: Cascade)
+  values          RequestFieldValue[]
+
+  @@unique([request_type_id, field_name], name: "uq_field_type_name")
+  @@index([organization_id])
+  @@index([request_type_id])
+  @@map("request_fields")
+}
+
+model Request {
+  id              String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organization_id String       @db.Uuid
+  request_number  String       @db.VarChar
+  employee_id     String       @db.Uuid
+  request_type_id String       @db.Uuid
+  department_id   String       @db.Uuid
+  title           String       @db.VarChar
+  description     String?      @db.Text
+  status          String       @default("DRAFT") @db.VarChar
+  current_stage   Int?
+  submitted_at    DateTime?    @db.Timestamp()
+  completed_at    DateTime?    @db.Timestamp()
+  withdrawn_at    DateTime?    @db.Timestamp()
+  deleted_at      DateTime?    @db.Timestamp()
+  created_at      DateTime     @default(now()) @db.Timestamp()
+  updated_at      DateTime     @default(now()) @updatedAt @db.Timestamp()
+
+  organization    Organization @relation(fields: [organization_id], references: [id])
+  employee        Employee     @relation(fields: [employee_id], references: [id])
+  request_type    RequestType  @relation(fields: [request_type_id], references: [id])
+  department      Department   @relation(fields: [department_id], references: [id])
+  
+  field_values    RequestFieldValue[]
+  attachments     RequestAttachment[]
+  approvals       RequestApproval[]
+  comments        RequestComment[]
+  status_history  RequestStatusHistory[]
+  email_queues    EmailQueue[]
+
+  @@unique([organization_id, request_number], name: "uq_request_org_number")
+  @@index([organization_id])
+  @@index([employee_id])
+  @@index([request_type_id])
+  @@index([department_id])
+  @@index([status])
+  @@map("requests")
+}
+
+model RequestFieldValue {
+  id               String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organization_id  String       @db.Uuid
+  request_id       String       @db.Uuid
+  request_field_id String       @db.Uuid
+  value            String?      @db.Text
+  created_at       DateTime     @default(now()) @db.Timestamp()
+
+  organization     Organization @relation(fields: [organization_id], references: [id])
+  request          Request      @relation(fields: [request_id], references: [id], onDelete: Cascade)
+  request_field    RequestField @relation(fields: [request_field_id], references: [id])
+
+  @@unique([request_id, request_field_id], name: "uq_field_value_per_request")
+  @@index([request_id])
+  @@map("request_field_values")
+}
+
+model RequestAttachment {
+  id              String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organization_id String       @db.Uuid
+  request_id      String       @db.Uuid
+  uploaded_by     String       @db.Uuid
+  file_name       String       @db.VarChar
+  file_url        String       @db.VarChar
+  file_size_kb    Int?
+  mime_type       String?      @db.VarChar
+  deleted_at      DateTime?    @db.Timestamp()
+  created_at      DateTime     @default(now()) @db.Timestamp()
+
+  organization    Organization @relation(fields: [organization_id], references: [id])
+  request         Request      @relation(fields: [request_id], references: [id], onDelete: Cascade)
+  uploader        User         @relation("AttachmentUploader", fields: [uploaded_by], references: [id])
+
+  @@index([request_id])
+  @@index([organization_id])
+  @@map("request_attachments")
+}
+
+model RequestApproval {
+  id              String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organization_id String       @db.Uuid
+  request_id      String       @db.Uuid
+  approval_level  Int
+  approver_id     String       @db.Uuid
+  action          String       @db.VarChar // APPROVED | REJECTED | FORWARDED | DELEGATED
+  comments        String?      @db.Text
+  due_at          DateTime?    @db.Timestamp()
+  is_overdue      Boolean      @default(false)
+  delegated_to    String?      @db.Uuid
+  is_final        Boolean      @default(false)
+  acted_at        DateTime?    @db.Timestamp()
+  created_at      DateTime     @default(now()) @db.Timestamp()
+
+  organization    Organization @relation(fields: [organization_id], references: [id])
+  request         Request      @relation(fields: [request_id], references: [id], onDelete: Cascade)
+  approver        Employee     @relation("Approver", fields: [approver_id], references: [id])
+  delegate        Employee?    @relation("DelegatedTo", fields: [delegated_to], references: [id])
+
+  @@index([organization_id])
+  @@index([request_id])
+  @@index([approver_id])
+  @@index([request_id, approval_level], name: "idx_approval_request_level")
+  @@map("request_approvals")
+}
+
+model RequestComment {
+  id              String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organization_id String       @db.Uuid
+  request_id      String       @db.Uuid
+  employee_id     String       @db.Uuid
+  comment         String       @db.Text
+  deleted_at      DateTime?    @db.Timestamp()
+  created_at      DateTime     @default(now()) @db.Timestamp()
+
+  organization    Organization @relation(fields: [organization_id], references: [id])
+  request         Request      @relation(fields: [request_id], references: [id], onDelete: Cascade)
+  employee        Employee     @relation(fields: [employee_id], references: [id])
+
+  @@index([request_id])
+  @@map("request_comments")
+}
+
+model RequestStatusHistory {
+  id              String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organization_id String       @db.Uuid
+  request_id      String       @db.Uuid
+  old_status      String?      @db.VarChar
+  new_status      String       @db.VarChar
+  changed_by      String       @db.Uuid
+  changed_at      DateTime     @default(now()) @db.Timestamp()
+
+  organization    Organization @relation(fields: [organization_id], references: [id])
+  request         Request      @relation(fields: [request_id], references: [id], onDelete: Cascade)
+  changer         User         @relation("StatusChanger", fields: [changed_by], references: [id])
+
+  @@index([request_id])
+  @@index([organization_id])
+  @@map("request_status_history")
+}
+
+// ============================================================
+//  LEAVE BALANCES
+// ============================================================
+
+model LeaveBalance {
+  id              String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organization_id String       @db.Uuid
+  employee_id     String       @db.Uuid
+  request_type_id String       @db.Uuid
+  year            Int          @db.SmallInt
+  entitled_days   Decimal      @default(0) @db.Decimal(5, 1)
+  used_days       Decimal      @default(0) @db.Decimal(5, 1)
+  pending_days    Decimal      @default(0) @db.Decimal(5, 1)
+  created_at      DateTime     @default(now()) @db.Timestamp()
+  updated_at      DateTime     @default(now()) @updatedAt @db.Timestamp()
+
+  organization    Organization @relation(fields: [organization_id], references: [id])
+  employee        Employee     @relation(fields: [employee_id], references: [id], onDelete: Cascade)
+  request_type    RequestType  @relation(fields: [request_type_id], references: [id])
+
+  @@unique([organization_id, employee_id, request_type_id, year], name: "uq_leave_balance")
+  @@index([organization_id])
+  @@index([employee_id])
+  @@map("leave_balances")
+}
+
+// ============================================================
+//  NOTIFICATIONS & EMAIL
+// ============================================================
+
+model Notification {
+  id              String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organization_id String       @db.Uuid
+  user_id         String       @db.Uuid
+  title           String       @db.VarChar
+  message         String       @db.Text
+  type            String       @db.VarChar
+  is_read         Boolean      @default(false)
+  created_at      DateTime     @default(now()) @db.Timestamp()
+
+  organization    Organization @relation(fields: [organization_id], references: [id])
+  user            User         @relation(fields: [user_id], references: [id], onDelete: Cascade)
+  email_queues    EmailQueue[]
+
+  @@index([organization_id])
+  @@index([user_id, is_read])
+  @@map("notifications")
+}
+
+model EmailQueue {
+  id                  String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organization_id     String       @db.Uuid
+  recipient_id        String       @db.Uuid
+  recipient_email     String       @db.VarChar
+  triggered_by        String?      @db.Uuid
+  notification_id     String?      @db.Uuid
+  request_id          String?      @db.Uuid
+  subject             String       @db.VarChar
+  body                String       @db.Text
+  type                String       @db.VarChar
+  status              String       @default("PENDING") @db.VarChar
+  scheduled_at        DateTime?    @db.Timestamp()
+  retry_count         Int          @default(0) @db.SmallInt
+  max_retries         Int          @default(3) @db.SmallInt
+  last_error          String?      @db.Text
+  failure_category    String?      @db.VarChar
+  provider_message_id String?      @db.VarChar
+  created_at          DateTime     @default(now()) @db.Timestamp()
+  sent_at             DateTime?    @db.Timestamp()
+
+  organization        Organization @relation(fields: [organization_id], references: [id])
+  recipient           User         @relation("EmailRecipient", fields: [recipient_id], references: [id])
+  triggerer           User?        @relation("EmailTriggerer", fields: [triggered_by], references: [id])
+  notification        Notification?@relation(fields: [notification_id], references: [id])
+  request             Request?     @relation(fields: [request_id], references: [id])
+
+  @@index([organization_id])
+  @@index([status, scheduled_at], name: "idx_email_queue_pending")
+  @@index([recipient_id])
+  @@index([request_id])
+  @@map("email_queue")
+}
+
+// ============================================================
+//  AUDIT LOGS
+// ============================================================
+
+model AuditLog {
+  id              String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organization_id String       @db.Uuid
+  actor_id        String       @db.Uuid
+  entity_type     String       @db.VarChar
+  entity_id       String       @db.Uuid
+  action          String       @db.VarChar
+  old_value       Json?        @db.JsonB
+  new_value       Json?        @db.JsonB
+  ip_address      String?      @db.VarChar
+  user_agent      String?      @db.VarChar
+  created_at      DateTime     @default(now()) @db.Timestamp()
+
+  organization    Organization @relation(fields: [organization_id], references: [id])
+  actor           User         @relation("ActorLogs", fields: [actor_id], references: [id])
+
+  @@index([organization_id])
+  @@index([actor_id])
+  @@index([organization_id, entity_type, entity_id], name: "idx_audit_entity")
+  @@index([created_at])
+  @@map("audit_logs")
+}
+
+model SuperAdminAuditLog {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  actor_id    String   @db.Uuid
+  action      String   @db.VarChar
+  entity_type String   @db.VarChar
+  entity_id   String?  @db.Uuid
+  old_value   Json?    @db.JsonB
+  new_value   Json?    @db.JsonB
+  ip_address  String?  @db.VarChar
+  user_agent  String?  @db.VarChar
+  created_at  DateTime @default(now()) @db.Timestamp()
+
+  actor       User     @relation("SAActorLogs", fields: [actor_id], references: [id])
+
+  @@index([actor_id])
+  @@index([entity_type, entity_id])
+  @@index([created_at])
+  @@map("super_admin_audit_logs")
+}
